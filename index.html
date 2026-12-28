@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Private Camera Connect</title>
+<style>
+:root{font-family:system-ui,Arial,sans-serif;color:#182230;background:#f3f6fa}
+*{box-sizing:border-box}body{margin:0;padding:22px}.wrap{max-width:720px;margin:auto}
+.card{background:white;border:1px solid #dce3ec;border-radius:18px;padding:20px;margin:14px 0;box-shadow:0 5px 20px #14213d0b}
+h1{font-size:25px;margin:0 0 6px}.muted{color:#5c6878;font-size:14px}
+label{display:block;font-weight:650;margin:14px 0 6px}
+input,button{font:inherit;width:100%;padding:12px;border-radius:11px;border:1px solid #cbd5e1}
+button{background:#155eef;color:white;border:0;font-weight:700;margin-top:12px;cursor:pointer}
+button.secondary{background:#e8eef8;color:#183153}button.danger{background:#b42318}
+button:disabled{opacity:.5;cursor:not-allowed}
+video{width:100%;background:#111;border-radius:12px;max-height:55vh}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.status{padding:10px;border-radius:10px;background:#eef4ff;margin-top:12px;font-size:14px}
+.hidden{display:none}.notice{font-size:13px;color:#596579;line-height:1.5}
+a{overflow-wrap:anywhere}
+</style>
+</head>
+<body><main class="wrap">
+  <h1>Private Camera Connect</h1>
+  <div class="muted">Consent-based remote camera preview and photo capture</div>
+
+  <section class="card" id="setup">
+    <p class="notice">Choose the role for this phone. The camera phone must explicitly allow camera access. Its user can stop sharing at any time.</p>
+    <label for="server">Your deployed server address (HTTPS)</label>
+    <input id="server" placeholder="https://your-app.example.com" autocomplete="url">
+    <label for="room">Private room code</label>
+    <input id="room" placeholder="e.g. 8-character code" maxlength="32">
+    <div class="row">
+      <button id="cameraBtn">This phone shares camera</button>
+      <button id="viewerBtn" class="secondary">This phone takes photos</button>
+    </div>
+    <div id="shareLinkBox" class="status hidden"></div>
+  </section>
+
+  <section class="card hidden" id="cameraPanel">
+    <h2>Camera phone</h2>
+    <p class="notice">When you tap Start sharing, your browser will ask for camera permission. Your camera is shared only while this page is open.</p>
+    <video id="localVideo" autoplay playsinline muted></video>
+    <button id="startShare">Allow camera and start sharing</button>
+    <button id="stopShare" class="danger" disabled>Stop sharing</button>
+    <div id="cameraStatus" class="status">Not sharing.</div>
+  </section>
+
+  <section class="card hidden" id="viewerPanel">
+    <h2>Controller phone</h2>
+    <video id="remoteVideo" autoplay playsinline></video>
+    <div class="row">
+      <button id="captureBtn" disabled>Capture photo</button>
+      <button id="disconnectBtn" class="secondary">Disconnect</button>
+    </div>
+    <div id="viewerStatus" class="status">Waiting for camera phone…</div>
+    <div id="photoArea"></div>
+  </section>
+</main>
+<script>
+(() => {
+ const $ = id => document.getElementById(id);
+ let ws=null, pc=null, localStream=null, role=null, room=null, serverUrl='';
+ const setStatus=(id,msg)=>$(id).textContent=msg;
+ const cleanServer = s => s.trim().replace(/\/+$/,'').replace(/^http:/,'ws:').replace(/^https:/,'wss:').replace(/^ws:/,'ws:').replace(/^wss:/,'wss:');
+ function connect(which){
+   serverUrl=cleanServer($('server').value);
+   room=$('room').value.trim();
+   if(!serverUrl || !/^wss?:\/\//.test(serverUrl)){alert('Enter your deployed server URL. Use HTTPS/WSS.');return}
+   if(!/^[a-zA-Z0-9_-]{4,32}$/.test(room)){alert('Room code must be 4–32 letters, numbers, _ or -.');return}
+   role=which;
+   ws=new WebSocket(serverUrl+'/signal');
+   ws.onopen=()=>{
+     ws.send(JSON.stringify({type:'join',room,role}));
+     $('setup').classList.add('hidden');
+     $(which==='camera'?'cameraPanel':'viewerPanel').classList.remove('hidden');
+     if(which==='viewer')setStatus('viewerStatus','Connected to signaling server. Waiting for camera phone…');
+   };
+   ws.onmessage=async ev=>{
+     let m; try{m=JSON.parse(ev.data)}catch{return}
+     if(m.type==='joined'){
+       if(role==='camera')setStatus('cameraStatus','Room ready. Tap “Allow camera and start sharing”.');
+     } else if(m.type==='peer-ready'){
+       if(role==='camera') await makeOffer();
+       else setStatus('viewerStatus','Camera phone is connected. Waiting for its permission and video…');
+     } else if(m.type==='offer' && role==='viewer'){
+       await ensurePeer();
+       await pc.setRemoteDescription(m.description);
+       const answer=await pc.createAnswer(); await pc.setLocalDescription(answer);
+       send({type:'answer',room,description:pc.localDescription});
+     } else if(m.type==='answer' && role==='camera'){
+       await pc.setRemoteDescription(m.description);
+     } else if(m.type==='ice' && pc && m.candidate){
+       try{await pc.addIceCandidate(m.candidate)}catch(e){}
+     } else if(m.type==='peer-left'){
+       setStatus(role==='camera'?'cameraStatus':'viewerStatus','The other phone disconnected.');
+       if(role==='viewer')$('captureBtn').disabled=true;
+     } else if(m.type==='error'){
+       alert(m.message||'Connection error');
+     }
+   };
+   ws.onclose=()=>{if(role==='camera')setStatus('cameraStatus','Signaling connection closed.');else setStatus('viewerStatus','Connection closed.')};
+   ws.onerror=()=>{if(role==='camera')setStatus('cameraStatus','Could not connect to server.');else setStatus('viewerStatus','Could not connect to server.')};
+ }
+ function send(m){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(m))}
+ async function ensurePeer(){
+   if(pc)return;
+   pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+   pc.onicecandidate=e=>{if(e.candidate)send({type:'ice',room,candidate:e.candidate})};
+   pc.ontrack=e=>{$('remoteVideo').srcObject=e.streams[0];$('captureBtn').disabled=false;setStatus('viewerStatus','Live camera connected. You can capture a photo.')};
+   pc.onconnectionstatechange=()=>{if(pc&&['failed','disconnected','closed'].includes(pc.connectionState)){ $('captureBtn').disabled=true; }};
+ }
+ async function makeOffer(){
+   if(!localStream)return;
+   await ensurePeer();
+   localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+   const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+   send({type:'offer',room,description:pc.localDescription});
+ }
+ $('cameraBtn').onclick=()=>connect('camera');
+ $('viewerBtn').onclick=()=>connect('viewer');
+ $('startShare').onclick=async()=>{
+   try{
+     localStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+     $('localVideo').srcObject=localStream;
+     $('startShare').disabled=true;$('stopShare').disabled=false;
+     setStatus('cameraStatus','Camera permission granted. Sharing is active.');
+     await makeOffer();
+   }catch(e){setStatus('cameraStatus','Camera unavailable or permission denied: '+e.message)}
+ };
+ $('stopShare').onclick=()=>{if(localStream)localStream.getTracks().forEach(t=>t.stop());localStream=null;if(pc){pc.close();pc=null}send({type:'leave',room});$('localVideo').srcObject=null;$('startShare').disabled=false;$('stopShare').disabled=true;setStatus('cameraStatus','Sharing stopped.')};
+ $('disconnectBtn').onclick=()=>{if(pc){pc.close();pc=null}send({type:'leave',room});$('remoteVideo').srcObject=null;$('captureBtn').disabled=true;setStatus('viewerStatus','Disconnected.')};
+ $('captureBtn').onclick=()=>{
+   const v=$('remoteVideo'); if(!v.videoWidth)return;
+   const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;
+   c.getContext('2d').drawImage(v,0,0);
+   c.toBlob(blob=>{
+     const url=URL.createObjectURL(blob),a=document.createElement('a');
+     a.href=url;a.download='camera-photo-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jpg';
+     a.textContent='Download captured photo';a.style.display='block';a.style.marginTop='12px';
+     $('photoArea').prepend(a);a.click();
+     setTimeout(()=>URL.revokeObjectURL(url),60000);
+   },'image/jpeg',.92);
+ };
+})();
+</script>
+</body></html>
